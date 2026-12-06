@@ -41,6 +41,35 @@ const setBasemapOpacity = () => basemap.setOpacity(Number($('basemap-opacity').v
 let basemap = BASEMAPS.osm.addTo(map)
 setBasemapOpacity()
 const warpedMapLayer = new WarpedMapLayer().addTo(map)
+
+// Allmaps (leaflet 1.0.0-beta.55, render 1.0.0-beta.84, the latest releases) takes a map's
+// transformation type from transformation.type alone and ignores options.order, so a second-order
+// annotation is drawn first-order (up to 3.4 m off on Egg Harbor City 1924 sheet 13-1). Set it per map.
+function honourOrder (annotation, results) {
+  const transformation = annotation.body?.transformation
+  const order = transformation?.options?.order
+  if (transformation?.type !== 'polynomial' || !order || order === 1) return
+  for (const result of results || []) {
+    if (result.ok && result.mapId) warpedMapLayer.setMapTransformationType(result.mapId, `polynomial${order}`)
+  }
+}
+
+// Masks that overlap are drawn in the order maps are added, the last on top. An inset lying wholly
+// inside another part (Millburn Township 1912 sheet 72-2 in 72-1) cannot be cut out of that part's
+// mask, which has no holes, and an inset drawn over a neighbour keeps that overlap
+// (scripts/mask_topology.py), so the smaller map must be drawn last. Order every map by its area on
+// the ground, largest at the back.
+function drawSmallestOnTop () {
+  const area = (ring) => {
+    let sum = 0
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) sum += (ring[j][0] + ring[i][0]) * (ring[j][1] - ring[i][1])
+    return Math.abs(sum / 2)
+  }
+  const maps = (warpedMapLayer.getWarpedMaps?.() || [])
+    .map((m) => ({ id: m.mapId, area: area(m.projectedGeoMask || m.geoMask || []) }))
+    .sort((a, b) => b.area - a.area)
+  if (maps.length > 1 && warpedMapLayer.bringMapsToFront) warpedMapLayer.bringMapsToFront(maps.map((m) => m.id))
+}
 const footprints = L.layerGroup().addTo(map)
 const dots = L.layerGroup().addTo(map)
 const markerLayer = L.layerGroup()
@@ -385,7 +414,8 @@ async function loadSheet(key, atlas, sheet) {
   const bundle = await loadBundle(atlas)
   // A stable id per sheet keeps the layer's maps apart; a copy leaves the cached bundle untouched.
   const annotation = { ...bundle.annotations[sheet.id], id: new URL(`data/atlases/${atlas.slug}#${sheet.id}`, location.href).href }
-  await warpedMapLayer.addGeoreferenceAnnotation(annotation)
+  honourOrder(annotation, await warpedMapLayer.addGeoreferenceAnnotation(annotation))
+  drawSmallestOnTop()
   const markers = buildMarkers(annotation).addTo(markerLayer)
   loaded.set(key, { annotation, markers })
   setOpacity(Number($('opacity').value))
